@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     VLLM_LOG_STATS_INTERVAL: float = 10.0
     VLLM_TRACE_FUNCTION: int = 0
     VLLM_USE_FLASHINFER_SAMPLER: bool = True
+    VLLM_USE_COOP_CUTLASS_TOPK_TOPP: bool = True
     VLLM_PP_LAYER_PARTITION: str | None = None
     VLLM_CPU_KVCACHE_SPACE: int | None = 0
     VLLM_CPU_OMP_THREADS_BIND: str = "auto"
@@ -817,6 +818,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_USE_FLASHINFER_SAMPLER": lambda: (
         bool(int(os.environ["VLLM_USE_FLASHINFER_SAMPLER"]))
         if "VLLM_USE_FLASHINFER_SAMPLER" in os.environ
+        else True
+    ),
+    # Whether to use the cuda.coop.cutlass CuTe DSL kernel for in-place
+    # top-k / top-p logit masking on CUDA 13+ when cuda-coop-cutlass is
+    # installed. Set to 0 to fall back to the Triton / PyTorch paths.
+    "VLLM_USE_COOP_CUTLASS_TOPK_TOPP": lambda: (
+        bool(int(os.environ["VLLM_USE_COOP_CUTLASS_TOPK_TOPP"]))
+        if "VLLM_USE_COOP_CUTLASS_TOPK_TOPP" in os.environ
         else True
     ),
     # Pipeline stage partition strategy

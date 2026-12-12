@@ -475,3 +475,45 @@ def has_fbgemm_gpu() -> bool:
 def has_cutedsl() -> bool:
     """Whether the optional `cutelass` package is available."""
     return _has_module("cutlass")
+
+
+@cache
+def has_cuda_coop_cutlass() -> bool:
+    """Whether `cuda.coop.cutlass` and a compatible CUDA 13 CuTe DSL
+    toolchain (`nvidia-cutlass-dsl>=4.9.0.dev1,<5` and CUDA 13 NVRTC) are
+    available. Performs metadata/spec checks only without initializing CUDA.
+    """
+    if not (_has_module("cutlass") and _has_module("cuda.coop.cutlass")):
+        return False
+
+    from packaging.version import InvalidVersion, Version
+
+    try:
+        dsl_ver = Version(importlib.metadata.version("nvidia-cutlass-dsl"))
+    except (importlib.metadata.PackageNotFoundError, InvalidVersion):
+        return False
+    if not (Version("4.9.0.dev1") <= dsl_ver < Version("5")):
+        return False
+
+    for pkg_name in (
+        "nvidia-cuda-nvrtc",
+        "nvidia-cuda-nvrtc-cu13",
+        "cuda-toolkit",
+    ):
+        try:
+            tk_ver = Version(importlib.metadata.version(pkg_name))
+            return tk_ver.major == 13 and tk_ver.minor >= 1
+        except (importlib.metadata.PackageNotFoundError, InvalidVersion):
+            continue
+
+    if _has_module("torch"):
+        import torch
+
+        cuda_ver_str = getattr(torch.version, "cuda", None)
+        if cuda_ver_str is not None:
+            try:
+                return Version(cuda_ver_str).major == 13
+            except InvalidVersion:
+                return False
+
+    return False
