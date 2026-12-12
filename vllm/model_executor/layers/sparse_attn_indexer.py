@@ -11,6 +11,10 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
+from vllm.model_executor.layers.sparse_attn_indexer_cutedsl import (
+    can_use_coop_dsa_lightning_indexer,
+    fused_dsa_lightning_indexer_coop,
+)
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import (
     fp8_fp4_mqa_logits,
@@ -208,6 +212,34 @@ def sparse_attn_indexer(
                 if q_scale is not None
                 else None
             )
+            w_slice = weights[chunk.token_start : chunk.token_end]
+            topk_indices = topk_indices_buffer[
+                chunk.token_start : chunk.token_end, :topk_tokens
+            ]
+            if (
+                not use_fp4_cache
+                and q_scale_slice is None
+                and k is not None
+                and k.shape[0] >= chunk.total_seq_lens
+                and can_use_coop_dsa_lightning_indexer(
+                    q_slice,
+                    w_slice,
+                    k[: chunk.total_seq_lens],
+                    topk_tokens,
+                )
+            ):
+                fused_dsa_lightning_indexer_coop(
+                    q_slice,
+                    w_slice,
+                    k[: chunk.total_seq_lens],
+                    cu_seqlen_ks=chunk.cu_seqlen_ks,
+                    cu_seqlen_ke=chunk.cu_seqlen_ke,
+                    out_indices=topk_indices.contiguous()
+                    if not topk_indices.is_contiguous()
+                    else topk_indices,
+                )
+                continue
+
             # DeepGEMM scalar-type tags (zero-copy): MXFP4 values → int8
             # (kPackedFP4), scales → int32 squeezed to 1-D kv_sf / 2-D q_sf.
             if use_fp4_cache:
@@ -225,7 +257,7 @@ def sparse_attn_indexer(
                     q_slice_cast,
                     k_quant_cast,
                     k_scale_cast,
-                    weights[chunk.token_start : chunk.token_end],
+                    w_slice,
                     chunk.cu_seqlen_ks,
                     chunk.cu_seqlen_ke,
                 )
@@ -233,16 +265,12 @@ def sparse_attn_indexer(
                 logits = fp8_fp4_mqa_logits(
                     (q_slice_cast, q_scale_slice),
                     (k_quant_cast, k_scale_cast),
-                    weights[chunk.token_start : chunk.token_end],
+                    w_slice,
                     chunk.cu_seqlen_ks,
                     chunk.cu_seqlen_ke,
                     clean_logits=False,
                 )
             num_rows = logits.shape[0]
-
-            topk_indices = topk_indices_buffer[
-                chunk.token_start : chunk.token_end, :topk_tokens
-            ]
 
             ops.top_k_per_row_prefill(
                 logits,
@@ -493,6 +521,38 @@ class SparseAttnIndexer(CustomOp):
             self.skip_k_cache_insert,
             self.use_fp4_cache,
         )
+
+    def forward_bf16_coop(
+        self,
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        k: torch.Tensor,
+        *,
+        cu_seqlen_ks: torch.Tensor | None = None,
+        cu_seqlen_ke: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Run fused Tensor Core + `cuda.coop.cutlass` BF16 DSA Lightning Indexer."""
+        num_q = int(q.shape[0])
+        out_view = self.topk_indices_buffer[:num_q, : self.topk_tokens]
+        if out_view.is_contiguous() and (out_view.data_ptr() % 16) == 0:
+            fused_dsa_lightning_indexer_coop(
+                q,
+                weights,
+                k,
+                cu_seqlen_ks=cu_seqlen_ks,
+                cu_seqlen_ke=cu_seqlen_ke,
+                out_indices=out_view,
+            )
+        else:
+            idx, _ = fused_dsa_lightning_indexer_coop(
+                q,
+                weights,
+                k,
+                cu_seqlen_ks=cu_seqlen_ks,
+                cu_seqlen_ke=cu_seqlen_ke,
+            )
+            out_view.copy_(idx)
+        return self.topk_indices_buffer
 
     def forward_xpu(
         self,

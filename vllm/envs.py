@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     VLLM_USE_FLASHINFER_SAMPLER: bool = True
     VLLM_USE_COOP_CUTLASS_TOPK_TOPP: bool = False
     VLLM_COOP_CUTLASS_TOPK_TOPP_MIN_BATCH: int = 64
+    VLLM_USE_COOP_CUTLASS_SPARSE_INDEXER: bool = True
     VLLM_PP_LAYER_PARTITION: str | None = None
     VLLM_CPU_KVCACHE_SPACE: int | None = 0
     VLLM_CPU_OMP_THREADS_BIND: str = "auto"
@@ -836,6 +837,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # small batch sizes). Set to 1 to force `TopKTopPCoopKernel` at all B.
     "VLLM_COOP_CUTLASS_TOPK_TOPP_MIN_BATCH": lambda: max(
         1, int(os.getenv("VLLM_COOP_CUTLASS_TOPK_TOPP_MIN_BATCH", "64"))
+    ),
+    # Whether to use the fused Tensor Core (tcgen05 TMEM / WarpMMA) +
+    # cuda.coop.cutlass BF16 DeepSeek Sparse Attention Lightning Indexer
+    # (including 2-stage Split-Skv for small query counts M_q <= 16).
+    "VLLM_USE_COOP_CUTLASS_SPARSE_INDEXER": lambda: (
+        bool(int(os.environ["VLLM_USE_COOP_CUTLASS_SPARSE_INDEXER"]))
+        if "VLLM_USE_COOP_CUTLASS_SPARSE_INDEXER" in os.environ
+        else True
     ),
     # Pipeline stage partition strategy
     "VLLM_PP_LAYER_PARTITION": lambda: os.getenv("VLLM_PP_LAYER_PARTITION", None),
