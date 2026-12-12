@@ -20,6 +20,11 @@ from dataclasses import dataclass
 
 import torch
 
+from vllm.v1.sample.ops.topk_topp_cutedsl import (
+    apply_top_k_top_p_cutedsl,
+    can_use_topk_topp_cutedsl,
+    warmup_topk_topp_cutedsl,
+)
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 from vllm.v1.sample.ops.topk_topp_triton import (
     apply_top_k_top_p_triton,
@@ -295,9 +300,17 @@ def run_benchmark(
 ):
     """Run all benchmarks and print results."""
     results = []
+    has_coop = can_use_topk_topp_cutedsl()
+    if has_coop:
+        warmup_topk_topp_cutedsl()
 
     print("=" * 100)
-    print("Top-k/Top-p Benchmark: Triton vs PyTorch Sort-based")
+    title = (
+        "Top-k/Top-p Benchmark: cuda.coop.cutlass vs Triton vs PyTorch Sort-based"
+        if has_coop
+        else "Top-k/Top-p Benchmark: Triton vs PyTorch Sort-based"
+    )
+    print(title)
     print("=" * 100)
     print()
 
@@ -307,6 +320,19 @@ def run_benchmark(
 
         # Create fresh logits for this config
         logits = create_logits(config.batch_size, config.vocab_size)
+
+        coop_time: float | None = None
+        coop_mem: int | None = None
+        if has_coop:
+            reset_memory_stats()
+            coop_time, coop_mem = benchmark_function(
+                apply_top_k_top_p_cutedsl,
+                logits,
+                config.k_values,
+                config.p_values,
+                warmup_iters,
+                benchmark_iters,
+            )
 
         # Benchmark Triton
         reset_memory_stats()
@@ -332,22 +358,44 @@ def run_benchmark(
 
         speedup = pytorch_time / triton_time if triton_time > 0 else float("inf")
         mem_ratio = pytorch_mem / triton_mem if triton_mem > 0 else float("inf")
+        coop_vs_triton = (
+            triton_time / coop_time
+            if (coop_time is not None and coop_time > 0)
+            else None
+        )
+        coop_vs_pytorch = (
+            pytorch_time / coop_time
+            if (coop_time is not None and coop_time > 0)
+            else None
+        )
 
         result = {
             "config": config,
+            "coop_time_ms": coop_time,
             "triton_time_ms": triton_time,
             "pytorch_time_ms": pytorch_time,
+            "coop_mem": coop_mem,
             "triton_mem": triton_mem,
             "pytorch_mem": pytorch_mem,
             "speedup": speedup,
             "mem_ratio": mem_ratio,
+            "coop_vs_triton": coop_vs_triton,
+            "coop_vs_pytorch": coop_vs_pytorch,
         }
         results.append(result)
 
         if verbose:
+            if coop_time is not None and coop_mem is not None:
+                print(
+                    f"  Coop:    {coop_time:.3f} ms, {format_memory(coop_mem)} "
+                    f"({coop_vs_triton:.2f}x vs Triton, "
+                    f"{coop_vs_pytorch:.2f}x vs PyTorch)"
+                )
             print(f"  Triton:  {triton_time:.3f} ms, {format_memory(triton_mem)}")
             print(f"  PyTorch: {pytorch_time:.3f} ms, {format_memory(pytorch_mem)}")
-            print(f"  Speedup: {speedup:.2f}x, Memory ratio: {mem_ratio:.2f}x")
+            print(
+                f"  Triton vs PyTorch: {speedup:.2f}x, Memory ratio: {mem_ratio:.2f}x"
+            )
             print()
 
         # Clean up
@@ -359,20 +407,29 @@ def run_benchmark(
 
 def print_summary_table(results: list[dict]):
     """Print a summary table of results."""
+    has_coop = bool(results and results[0]["coop_time_ms"] is not None)
+    width = 152 if has_coop else 130
     print()
-    print("=" * 130)
+    print("=" * width)
     print("SUMMARY TABLE")
-    print("=" * 130)
+    print("=" * width)
     print()
 
-    # Header
-    header = (
-        f"{'Scenario':<40} {'Batch':>6} {'Vocab':>7} {'Ops%':>6} "
-        f"{'Triton (ms)':>12} {'PyTorch (ms)':>13} {'Speedup':>8} "
-        f"{'Tri Mem':>10} {'Pyt Mem':>10}"
-    )
+    if has_coop:
+        header = (
+            f"{'Scenario':<26} {'Batch':>6} {'Vocab':>7} {'Ops%':>6} "
+            f"{'Coop (ms)':>10} {'Triton (ms)':>12} {'PyTorch (ms)':>13} "
+            f"{'Coop/Tri':>9} {'Coop/Pyt':>9} "
+            f"{'Coop Mem':>10} {'Tri Mem':>10} {'Pyt Mem':>10}"
+        )
+    else:
+        header = (
+            f"{'Scenario':<40} {'Batch':>6} {'Vocab':>7} {'Ops%':>6} "
+            f"{'Triton (ms)':>12} {'PyTorch (ms)':>13} {'Speedup':>8} "
+            f"{'Tri Mem':>10} {'Pyt Mem':>10}"
+        )
     print(header)
-    print("-" * 130)
+    print("-" * width)
 
     # Group by scenario type
     current_vocab = None
@@ -382,20 +439,35 @@ def print_summary_table(results: list[dict]):
         # Add separator between vocab sizes
         if current_vocab != config.vocab_size:
             if current_vocab is not None:
-                print("-" * 130)
+                print("-" * width)
             current_vocab = config.vocab_size
 
         scenario = config.name.split("_b")[0]  # Extract scenario name
-        print(
-            f"{scenario:<40} {config.batch_size:>6} {config.vocab_size:>7} "
-            f"{config.ops_pct:>5.0f}% "
-            f"{result['triton_time_ms']:>12.3f} {result['pytorch_time_ms']:>13.3f} "
-            f"{result['speedup']:>7.2f}x "
-            f"{format_memory(result['triton_mem']):>10} "
-            f"{format_memory(result['pytorch_mem']):>10}"
-        )
+        if has_coop:
+            print(
+                f"{scenario:<26} {config.batch_size:>6} {config.vocab_size:>7} "
+                f"{config.ops_pct:>5.0f}% "
+                f"{result['coop_time_ms']:>10.3f} "
+                f"{result['triton_time_ms']:>12.3f} "
+                f"{result['pytorch_time_ms']:>13.3f} "
+                f"{result['coop_vs_triton']:>8.2f}x "
+                f"{result['coop_vs_pytorch']:>8.2f}x "
+                f"{format_memory(result['coop_mem']):>10} "
+                f"{format_memory(result['triton_mem']):>10} "
+                f"{format_memory(result['pytorch_mem']):>10}"
+            )
+        else:
+            print(
+                f"{scenario:<40} {config.batch_size:>6} {config.vocab_size:>7} "
+                f"{config.ops_pct:>5.0f}% "
+                f"{result['triton_time_ms']:>12.3f} "
+                f"{result['pytorch_time_ms']:>13.3f} "
+                f"{result['speedup']:>7.2f}x "
+                f"{format_memory(result['triton_mem']):>10} "
+                f"{format_memory(result['pytorch_mem']):>10}"
+            )
 
-    print("=" * 130)
+    print("=" * width)
 
 
 def main():
