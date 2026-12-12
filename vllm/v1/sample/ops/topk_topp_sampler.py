@@ -12,6 +12,10 @@ from vllm.config.model import LogprobsMode
 from vllm.logger import init_logger
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.triton_utils import HAS_TRITON
+from vllm.v1.sample.ops.topk_topp_cutedsl import (
+    can_use_topk_topp_cutedsl,
+    try_apply_top_k_top_p_cutedsl,
+)
 
 if HAS_TRITON:
     from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
@@ -314,6 +318,11 @@ def apply_top_k_top_p(
         if HAS_TRITON:
             return apply_top_k_top_p_triton(logits, k, p)
         return apply_top_k_top_p_pytorch(logits, k, p, allow_cpu_sync=True)
+
+    if can_use_topk_topp_cutedsl(logits):
+        out = try_apply_top_k_top_p_cutedsl(logits, k, p)
+        if out is not None:
+            return out
 
     if HAS_TRITON and logits.shape[0] >= 8:
         return apply_top_k_top_p_triton(logits, k, p)
