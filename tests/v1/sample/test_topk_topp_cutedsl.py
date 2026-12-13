@@ -27,8 +27,40 @@ COOP_CUTLASS_AVAILABLE = torch.cuda.is_available() and has_cuda_coop_cutlass()
 
 def test_toolchain_and_env_gating(monkeypatch: pytest.MonkeyPatch):
     """Verify optional dependency/env-var gating and graceful fallback."""
+    import importlib.metadata
+
+    from vllm.utils import import_utils
+
     is_avail = has_cuda_coop_cutlass()
     assert isinstance(is_avail, bool)
+
+    # Multi-package metadata guard: an older `nvidia-cuda-nvrtc==13.0.88`
+    # entry must not shadow a valid `cuda-toolkit==13.4.1.0` entry.
+    orig_version = importlib.metadata.version
+    orig_has_module = import_utils._has_module
+
+    def _fake_version(pkg: str) -> str:
+        if pkg == "nvidia-cutlass-dsl":
+            return "4.9.0"
+        if pkg == "nvidia-cuda-nvrtc":
+            return "13.0.88"
+        if pkg == "cuda-toolkit":
+            return "13.4.1.0"
+        return orig_version(pkg)
+
+    monkeypatch.setattr(import_utils, "_has_module", lambda _m: True)
+    monkeypatch.setattr(importlib.metadata, "version", _fake_version)
+    has_cuda_coop_cutlass.cache_clear()
+    try:
+        assert has_cuda_coop_cutlass() is True
+    finally:
+        monkeypatch.setattr(import_utils, "_has_module", orig_has_module)
+        monkeypatch.setattr(importlib.metadata, "version", orig_version)
+        has_cuda_coop_cutlass.cache_clear()
+
+    # Default policy is opt-in (False) when env var is unset.
+    monkeypatch.delenv("VLLM_USE_COOP_CUTLASS_TOPK_TOPP", raising=False)
+    assert envs.environment_variables["VLLM_USE_COOP_CUTLASS_TOPK_TOPP"]() is False
 
     cpu_logits = torch.randn(4, 128, dtype=torch.float32, device="cpu")
     assert not can_use_topk_topp_cutedsl(cpu_logits)
@@ -54,9 +86,17 @@ def test_toolchain_and_env_gating(monkeypatch: pytest.MonkeyPatch):
     )
 
     if COOP_CUTLASS_AVAILABLE:
+        # Min-batch occupancy gate defers small batches when Triton is present.
+        monkeypatch.setattr(envs, "VLLM_USE_COOP_CUTLASS_TOPK_TOPP", True)
+        monkeypatch.setattr(envs, "VLLM_COOP_CUTLASS_TOPK_TOPP_MIN_BATCH", 64)
+        if topk_topp_cutedsl.HAS_TRITON:
+            assert not can_use_topk_topp_cutedsl(gpu_f32)
+        gpu_large = torch.randn(64, 1024, dtype=torch.float32, device="cuda")
+        assert can_use_topk_topp_cutedsl(gpu_large)
+
         # Simulated compile failure disables CuTe DSL once without mutating
         # input logits prior to fallback.
-        monkeypatch.setattr(envs, "VLLM_USE_COOP_CUTLASS_TOPK_TOPP", True)
+        monkeypatch.setattr(envs, "VLLM_COOP_CUTLASS_TOPK_TOPP_MIN_BATCH", 1)
         monkeypatch.setattr(topk_topp_cutedsl, "_COMPILE_DISABLED", False)
 
         def _boom(*_args, **_kwargs):
@@ -79,7 +119,9 @@ class TestCoopCutlassTopkTopp:
     """Comprehensive tests for `apply_top_k_top_p_cutedsl`."""
 
     @pytest.fixture(autouse=True)
-    def setup(self):
+    def setup(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(envs, "VLLM_USE_COOP_CUTLASS_TOPK_TOPP", True)
+        monkeypatch.setattr(envs, "VLLM_COOP_CUTLASS_TOPK_TOPP_MIN_BATCH", 1)
         self.device = torch.device("cuda")
         self.generator = Generator(device=self.device).manual_seed(42)
         warmup_topk_topp_cutedsl()
@@ -676,3 +718,48 @@ class TestCoopCutlassTopkTopp:
         torch.cuda.synchronize()
         ref2 = apply_top_k_top_p_pytorch(src.clone(), k, p)
         torch.testing.assert_close(work_view, ref2, rtol=1e-5, atol=1e-5)
+
+    def test_tie_rerun_bitwise_determinism_and_peaked_fast_exit(self):
+        """BF16-quantized tied logits must produce bitwise-identical masks
+        across reruns (ascending-column tie resolution), and peaked rows where
+        `top1_prob >= p` must match reference masking via the 1-pass fast exit.
+        """
+        batch_size, vocab_size = 32, 151936
+        bf16_logits = (
+            torch.randn(
+                batch_size,
+                vocab_size,
+                device=self.device,
+                generator=self.generator,
+                dtype=torch.bfloat16,
+            )
+            * 2.0
+        ).to(torch.float32)
+
+        k = torch.full((batch_size,), 50, device=self.device, dtype=torch.int32)
+        p = torch.full((batch_size,), 0.95, device=self.device, dtype=torch.float32)
+
+        for k_arg, p_arg in ((k, None), (None, p), (k, p)):
+            first = apply_top_k_top_p_cutedsl(bf16_logits.clone(), k_arg, p_arg)
+            for _ in range(16):
+                again = apply_top_k_top_p_cutedsl(bf16_logits.clone(), k_arg, p_arg)
+                assert torch.equal(first, again), (
+                    "Non-deterministic tie selection detected across reruns"
+                )
+
+        # Peaked rows: argmax logit +25.0 vs background N(0, 1) -> top1_prob > 0.9999
+        peaked = torch.randn(
+            16,
+            vocab_size,
+            device=self.device,
+            generator=self.generator,
+            dtype=torch.float32,
+        )
+        argmax_cols = torch.arange(16, device=self.device) * 997 % vocab_size
+        peaked[torch.arange(16, device=self.device), argmax_cols] = 28.0
+        # Row 0 also tests tied argmax tokens covering p=0.95 (2 tokens -> 0.50 each)
+        peaked[0, 50000] = 28.0
+        p_peaked = torch.full((16,), 0.95, device=self.device, dtype=torch.float32)
+        out_peaked = apply_top_k_top_p_cutedsl(peaked.clone(), None, p_peaked)
+        ref_peaked = apply_top_k_top_p_pytorch(peaked.clone(), None, p_peaked)
+        assert torch.equal(out_peaked, ref_peaked)

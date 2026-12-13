@@ -37,6 +37,7 @@ import torch
 
 from vllm import envs
 from vllm.logger import init_logger
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.import_utils import has_cuda_coop_cutlass
 
 logger = init_logger(__name__)
@@ -58,9 +59,12 @@ def can_use_topk_topp_cutedsl(logits: torch.Tensor | None = None) -> bool:
         return False
     if not has_cuda_coop_cutlass():
         return False
-    return logits is None or (
-        logits.is_cuda and logits.ndim == 2 and logits.dtype == torch.float32
-    )
+    if logits is None:
+        return True
+    if not (logits.is_cuda and logits.ndim == 2 and logits.dtype == torch.float32):
+        return False
+    min_batch = envs.VLLM_COOP_CUTLASS_TOPK_TOPP_MIN_BATCH if HAS_TRITON else 1
+    return int(logits.shape[0]) >= min_batch
 
 
 if has_cuda_coop_cutlass():
@@ -70,7 +74,7 @@ if has_cuda_coop_cutlass():
     import cutlass
     import cutlass.cute as cute
     from cuda.bindings.driver import CUstream
-    from cutlass import Float32, Int32, Int64, Uint32
+    from cutlass import Float32, Int32, Int64, Uint32, Uint64
     from cutlass._mlir.dialects import llvm
     from cutlass.cute.runtime import make_ptr
     from cutlass.cutlass_dsl import T, dsl_user_op
@@ -203,15 +207,60 @@ if has_cuda_coop_cutlass():
         )
 
     @dsl_user_op
-    def _smem_atomic_add_f32(
-        smem_addr: Int32, val: Float32, *, loc=None, ip=None
-    ) -> Float32:
+    def _smem_atomic_add_u64(
+        smem_addr: Int32, val: Uint64, *, loc=None, ip=None
+    ) -> Uint64:
+        """Associative shared-memory 64-bit integer atomic add for deterministic
+        Q22.42 fixed-point Top-P bin mass accumulation.
+        """
+        out = llvm.inline_asm(
+            T.i64(),
+            [smem_addr.ir_value(loc=loc, ip=ip), val.ir_value(loc=loc, ip=ip)],
+            "atom.shared.add.u64 $0, [$1], $2;",
+            "=l,r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            loc=loc,
+            ip=ip,
+        )
+        return Uint64(out)
+
+    @dsl_user_op
+    def _f32_weight_to_fx42_u64(w: Float32, *, loc=None, ip=None) -> Uint64:
+        """Convert normalized weight `w in [0.0, 1.0]` to Q22.42 fixed-point
+        `uint64` (`round(w * 2^42)`, where `0f54800000 == 2^42`).
+        """
+        out = llvm.inline_asm(
+            T.i64(),
+            [w.ir_value(loc=loc, ip=ip)],
+            "{\n\t"
+            ".reg .f32 %scaled;\n\t"
+            "mul.rn.f32 %scaled, $1, 0f54800000;\n\t"
+            "cvt.rni.u64.f32 $0, %scaled;\n\t"
+            "}",
+            "=l,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            loc=loc,
+            ip=ip,
+        )
+        return Uint64(out)
+
+    @dsl_user_op
+    def _fx42_u64_to_f32(u: Uint64, *, loc=None, ip=None) -> Float32:
+        """Convert Q22.42 fixed-point `uint64` back to `float32` (`u * 2^-42`,
+        where `0f2A800000 == 2^-42`).
+        """
         out = llvm.inline_asm(
             T.f32(),
-            [smem_addr.ir_value(loc=loc, ip=ip), val.ir_value(loc=loc, ip=ip)],
-            "atom.shared.add.f32 $0, [$1], $2;",
-            "=f,r,f",
-            has_side_effects=True,
+            [u.ir_value(loc=loc, ip=ip)],
+            "{\n\t"
+            ".reg .f32 %uf;\n\t"
+            "cvt.rn.f32.u64 %uf, $1;\n\t"
+            "mul.rn.f32 $0, %uf, 0f2A800000;\n\t"
+            "}",
+            "=f,l",
+            has_side_effects=False,
             is_align_stack=False,
             loc=loc,
             ip=ip,
@@ -376,9 +425,9 @@ if has_cuda_coop_cutlass():
         cute.arch.sync_threads()
 
     @cute.jit
-    def _zero_smem_u32_f32(
+    def _zero_smem_u32_u64(
         s_u32: cute.Tensor,
-        s_f32: cute.Tensor,
+        s_u64: cute.Tensor,
         s_ctrl_u32: cute.Tensor,
         tid: Int32,
     ):
@@ -386,7 +435,7 @@ if has_cuda_coop_cutlass():
         for i in cutlass.range_constexpr(_ITEMS_PER_THREAD):
             idx = tid * _ITEMS_PER_THREAD + i
             s_u32[idx] = Uint32(0)
-            s_f32[idx] = Float32(0.0)
+            s_u64[idx] = Uint64(0)
         if tid < Int32(8):
             s_ctrl_u32[tid] = Uint32(0)
         cute.arch.sync_threads()
@@ -401,12 +450,23 @@ if has_cuda_coop_cutlass():
         vocab_size: Int32,
         tid: Int32,
         s_ctrl_u32: cute.Tensor,
-    ) -> tuple[Uint32, Uint32, Uint32, Int32]:
-        """2x-unrolled 128-bit bounds pre-pass for standalone Top-P."""
+        s_ctrl_f32: cute.Tensor,
+    ) -> tuple[Uint32, Uint32, Uint32, Int32, Float32, Uint32]:
+        """2x-unrolled 128-bit bounds + online-softmax pre-pass for standalone
+        Top-P. Returns `(u_min, u_max, total_valid, has_nan, total_mass,
+        max_count)` so peaked rows where `max_count >= p * total_mass`
+        (`top1_prob >= p`) can short-circuit immediately without histogram or
+        radix-sort passes.
+        """
         local_min_u = Uint32(0xFFFFFFFF)
         local_max_u = Uint32(0)
         local_valid = Uint32(0)
         local_nan = Uint32(0)
+        local_posinf = Uint32(0)
+        local_fin_max_u = Uint32(0)
+        local_fin_max_f = Float32(-float("inf"))
+        local_fin_max_cnt = Uint32(0)
+        local_sum_exp = Float32(0.0)
 
         n_vec_pair = (n_vec // Int32(2)) * Int32(2)
         vec_idx = tid * Int32(2)
@@ -439,6 +499,32 @@ if has_cuda_coop_cutlass():
                     if u > local_max_u:
                         local_max_u = u
                     local_valid = local_valid + Uint32(1)
+                    if r == Uint32(0x7F800000):
+                        local_posinf = local_posinf + Uint32(1)
+                    else:
+                        if u > local_fin_max_u:
+                            if local_fin_max_cnt > Uint32(0):
+                                diff = local_fin_max_f - v
+                                scale = Float32(0.0)
+                                if diff > Float32(-104.0):
+                                    scale = cute.math.exp2(
+                                        diff * Float32(_RCP_LN2), fastmath=True
+                                    )
+                                local_sum_exp = local_sum_exp * scale + Float32(1.0)
+                            else:
+                                local_sum_exp = Float32(1.0)
+                            local_fin_max_u = u
+                            local_fin_max_f = v
+                            local_fin_max_cnt = Uint32(1)
+                        elif u == local_fin_max_u:
+                            local_sum_exp = local_sum_exp + Float32(1.0)
+                            local_fin_max_cnt = local_fin_max_cnt + Uint32(1)
+                        else:
+                            diff = v - local_fin_max_f
+                            if diff > Float32(-104.0):
+                                local_sum_exp = local_sum_exp + cute.math.exp2(
+                                    diff * Float32(_RCP_LN2), fastmath=True
+                                )
                 elif _is_nan_raw(r) != Int32(0):
                     local_nan = local_nan + Uint32(1)
 
@@ -464,6 +550,32 @@ if has_cuda_coop_cutlass():
                     if u > local_max_u:
                         local_max_u = u
                     local_valid = local_valid + Uint32(1)
+                    if r == Uint32(0x7F800000):
+                        local_posinf = local_posinf + Uint32(1)
+                    else:
+                        if u > local_fin_max_u:
+                            if local_fin_max_cnt > Uint32(0):
+                                diff = local_fin_max_f - v
+                                scale = Float32(0.0)
+                                if diff > Float32(-104.0):
+                                    scale = cute.math.exp2(
+                                        diff * Float32(_RCP_LN2), fastmath=True
+                                    )
+                                local_sum_exp = local_sum_exp * scale + Float32(1.0)
+                            else:
+                                local_sum_exp = Float32(1.0)
+                            local_fin_max_u = u
+                            local_fin_max_f = v
+                            local_fin_max_cnt = Uint32(1)
+                        elif u == local_fin_max_u:
+                            local_sum_exp = local_sum_exp + Float32(1.0)
+                            local_fin_max_cnt = local_fin_max_cnt + Uint32(1)
+                        else:
+                            diff = v - local_fin_max_f
+                            if diff > Float32(-104.0):
+                                local_sum_exp = local_sum_exp + cute.math.exp2(
+                                    diff * Float32(_RCP_LN2), fastmath=True
+                                )
                 elif _is_nan_raw(r) != Int32(0):
                     local_nan = local_nan + Uint32(1)
 
@@ -478,6 +590,32 @@ if has_cuda_coop_cutlass():
                 if u > local_max_u:
                     local_max_u = u
                 local_valid = local_valid + Uint32(1)
+                if r == Uint32(0x7F800000):
+                    local_posinf = local_posinf + Uint32(1)
+                else:
+                    if u > local_fin_max_u:
+                        if local_fin_max_cnt > Uint32(0):
+                            diff = local_fin_max_f - v
+                            scale = Float32(0.0)
+                            if diff > Float32(-104.0):
+                                scale = cute.math.exp2(
+                                    diff * Float32(_RCP_LN2), fastmath=True
+                                )
+                            local_sum_exp = local_sum_exp * scale + Float32(1.0)
+                        else:
+                            local_sum_exp = Float32(1.0)
+                        local_fin_max_u = u
+                        local_fin_max_f = v
+                        local_fin_max_cnt = Uint32(1)
+                    elif u == local_fin_max_u:
+                        local_sum_exp = local_sum_exp + Float32(1.0)
+                        local_fin_max_cnt = local_fin_max_cnt + Uint32(1)
+                    else:
+                        diff = v - local_fin_max_f
+                        if diff > Float32(-104.0):
+                            local_sum_exp = local_sum_exp + cute.math.exp2(
+                                diff * Float32(_RCP_LN2), fastmath=True
+                            )
             elif _is_nan_raw(r) != Int32(0):
                 local_nan = local_nan + Uint32(1)
             col = col + Int32(_BLOCK_THREADS)
@@ -494,10 +632,42 @@ if has_cuda_coop_cutlass():
             s_ctrl_u32[3] = nan_red
         cute.arch.sync_threads()
 
+        u_max_glob = s_ctrl_u32[1]
+        row_max_glob = _ordered_u32_to_float(u_max_glob)
+        my_mass = Float32(0.0)
+        my_max_cnt = Uint32(0)
+        if s_ctrl_u32[2] > Uint32(0):
+            if _f32_to_u32_bits(row_max_glob) == Uint32(0x7F800000):
+                my_mass = Float32(local_posinf)
+                my_max_cnt = local_posinf
+            else:
+                if local_fin_max_cnt > Uint32(0):
+                    d_glob = local_fin_max_f - row_max_glob
+                    if d_glob > Float32(-104.0):
+                        my_mass = local_sum_exp * cute.math.exp2(
+                            d_glob * Float32(_RCP_LN2), fastmath=True
+                        )
+                    if local_fin_max_u == u_max_glob:
+                        my_max_cnt = local_fin_max_cnt
+
+        tot_mass_red = coop.sum(block, my_mass, temp_storage=scratch)
+        max_cnt_red = coop.sum(block, my_max_cnt, temp_storage=scratch)
+        if tid == Int32(0):
+            s_ctrl_f32[0] = tot_mass_red
+            s_ctrl_u32[7] = max_cnt_red
+        cute.arch.sync_threads()
+
         has_nan = Int32(0)
         if s_ctrl_u32[3] > Uint32(0):
             has_nan = Int32(1)
-        return s_ctrl_u32[0], s_ctrl_u32[1], s_ctrl_u32[2], has_nan
+        return (
+            s_ctrl_u32[0],
+            u_max_glob,
+            s_ctrl_u32[2],
+            has_nan,
+            s_ctrl_f32[0],
+            s_ctrl_u32[7],
+        )
 
     @cute.jit
     def _collect_candidates_to_smem(
@@ -707,6 +877,8 @@ if has_cuda_coop_cutlass():
 
     @cute.jit
     def _apply_mask_writeback(
+        block,
+        scratch,
         row_addr: Int64,
         n_vec: Int32,
         scalar_start: Int32,
@@ -717,86 +889,160 @@ if has_cuda_coop_cutlass():
         mask_value: Float32,
         s_ctrl_u32: cute.Tensor,
     ):
-        """Vectorized 128-bit in-place mask writeback, skipping unchanged sectors."""
-        cute.arch.sync_threads()
-        if tid == Int32(0):
-            s_ctrl_u32[6] = Uint32(0)
-        cute.arch.sync_threads()
-        ties_addr = (s_ctrl_u32.iterator + Int32(6)).toint()
+        """Vectorized 128-bit in-place mask writeback, skipping unchanged sectors
+        and assigning tie quotas deterministically in ascending column order via
+        block-wide `coop.exclusive_sum` (zero atomic races across reruns).
+        """
         mask_raw = _f32_to_u32_bits(mask_value)
+        running_ties = Uint32(0)
 
-        vec_idx = tid
-        while vec_idx < n_vec:
+        n_vec_tiles = (n_vec + Int32(_BLOCK_THREADS - 1)) // Int32(_BLOCK_THREADS)
+        tile_idx = Int32(0)
+        while tile_idx < n_vec_tiles:
+            vec_idx = tile_idx * Int32(_BLOCK_THREADS) + tid
+            in_bounds = Int32(0)
             addr = row_addr + vec_idx.to(Int64) * Int64(16)
-            v0, v1, v2, v3 = _gmem_load_f32x4(addr)
+            v0 = mask_value
+            v1 = mask_value
+            v2 = mask_value
+            v3 = mask_value
+            r0 = mask_raw
+            r1 = mask_raw
+            r2 = mask_raw
+            r3 = mask_raw
+            gt0 = Int32(0)
+            gt1 = Int32(0)
+            gt2 = Int32(0)
+            gt3 = Int32(0)
+            t0 = Uint32(0)
+            t1 = Uint32(0)
+            t2 = Uint32(0)
+            t3 = Uint32(0)
 
-            r0 = _f32_to_u32_bits(v0)
-            r1 = _f32_to_u32_bits(v1)
-            r2 = _f32_to_u32_bits(v2)
-            r3 = _f32_to_u32_bits(v3)
+            if vec_idx < n_vec:
+                in_bounds = Int32(1)
+                v0, v1, v2, v3 = _gmem_load_f32x4(addr)
+                r0 = _f32_to_u32_bits(v0)
+                r1 = _f32_to_u32_bits(v1)
+                r2 = _f32_to_u32_bits(v2)
+                r3 = _f32_to_u32_bits(v3)
 
-            o0 = mask_value
-            if _is_valid_raw(r0) != Int32(0):
-                u0 = _float_to_ordered_u32(v0)
-                if u0 > u_pivot:
+                if _is_valid_raw(r0) != Int32(0):
+                    u0 = _float_to_ordered_u32(v0)
+                    if u0 > u_pivot:
+                        gt0 = Int32(1)
+                    elif u0 == u_pivot:
+                        t0 = Uint32(1)
+                if _is_valid_raw(r1) != Int32(0):
+                    u1 = _float_to_ordered_u32(v1)
+                    if u1 > u_pivot:
+                        gt1 = Int32(1)
+                    elif u1 == u_pivot:
+                        t1 = Uint32(1)
+                if _is_valid_raw(r2) != Int32(0):
+                    u2 = _float_to_ordered_u32(v2)
+                    if u2 > u_pivot:
+                        gt2 = Int32(1)
+                    elif u2 == u_pivot:
+                        t2 = Uint32(1)
+                if _is_valid_raw(r3) != Int32(0):
+                    u3 = _float_to_ordered_u32(v3)
+                    if u3 > u_pivot:
+                        gt3 = Int32(1)
+                    elif u3 == u_pivot:
+                        t3 = Uint32(1)
+
+            base_tie = running_ties
+            if running_ties < ties_to_keep:
+                td_t = coop.ThreadData(1)
+                td_t[0] = t0 + t1 + t2 + t3
+                agg_t = coop.ThreadData(1)
+                pref_t = coop.exclusive_sum(
+                    block, td_t, aggregate_output=agg_t, temp_storage=scratch
+                )
+                base_tie = running_ties + pref_t[0]
+                if tid == Int32(0):
+                    s_ctrl_u32[6] = running_ties + agg_t[0]
+                cute.arch.sync_threads()
+                running_ties = s_ctrl_u32[6]
+
+            if in_bounds != Int32(0):
+                cur = base_tie
+                o0 = mask_value
+                if (gt0 != Int32(0)) or ((t0 != Uint32(0)) and (cur < ties_to_keep)):
                     o0 = v0
-                elif u0 == u_pivot:
-                    if _smem_atomic_add_u32(ties_addr, Uint32(1)) < ties_to_keep:
-                        o0 = v0
+                cur = cur + t0
 
-            o1 = mask_value
-            if _is_valid_raw(r1) != Int32(0):
-                u1 = _float_to_ordered_u32(v1)
-                if u1 > u_pivot:
+                o1 = mask_value
+                if (gt1 != Int32(0)) or ((t1 != Uint32(0)) and (cur < ties_to_keep)):
                     o1 = v1
-                elif u1 == u_pivot:
-                    if _smem_atomic_add_u32(ties_addr, Uint32(1)) < ties_to_keep:
-                        o1 = v1
+                cur = cur + t1
 
-            o2 = mask_value
-            if _is_valid_raw(r2) != Int32(0):
-                u2 = _float_to_ordered_u32(v2)
-                if u2 > u_pivot:
+                o2 = mask_value
+                if (gt2 != Int32(0)) or ((t2 != Uint32(0)) and (cur < ties_to_keep)):
                     o2 = v2
-                elif u2 == u_pivot:
-                    if _smem_atomic_add_u32(ties_addr, Uint32(1)) < ties_to_keep:
-                        o2 = v2
+                cur = cur + t2
 
-            o3 = mask_value
-            if _is_valid_raw(r3) != Int32(0):
-                u3 = _float_to_ordered_u32(v3)
-                if u3 > u_pivot:
+                o3 = mask_value
+                if (gt3 != Int32(0)) or ((t3 != Uint32(0)) and (cur < ties_to_keep)):
                     o3 = v3
-                elif u3 == u_pivot:
-                    if _smem_atomic_add_u32(ties_addr, Uint32(1)) < ties_to_keep:
-                        o3 = v3
 
-            if (
-                (_f32_to_u32_bits(o0) != r0)
-                or (_f32_to_u32_bits(o1) != r1)
-                or (_f32_to_u32_bits(o2) != r2)
-                or (_f32_to_u32_bits(o3) != r3)
-            ):
-                _gmem_store_f32x4(addr, o0, o1, o2, o3)
+                if (
+                    (_f32_to_u32_bits(o0) != r0)
+                    or (_f32_to_u32_bits(o1) != r1)
+                    or (_f32_to_u32_bits(o2) != r2)
+                    or (_f32_to_u32_bits(o3) != r3)
+                ):
+                    _gmem_store_f32x4(addr, o0, o1, o2, o3)
 
-            vec_idx = vec_idx + Int32(_BLOCK_THREADS)
+            tile_idx = tile_idx + Int32(1)
 
-        col = scalar_start + tid
-        while col < vocab_size:
-            addr = row_addr + col.to(Int64) * Int64(4)
-            v = _gmem_load_f32(addr)
-            r = _f32_to_u32_bits(v)
-            keep = Int32(0)
-            if _is_valid_raw(r) != Int32(0):
-                u = _float_to_ordered_u32(v)
-                if u > u_pivot:
-                    keep = Int32(1)
-                elif u == u_pivot:
-                    if _smem_atomic_add_u32(ties_addr, Uint32(1)) < ties_to_keep:
-                        keep = Int32(1)
-            if (keep == Int32(0)) and (r != mask_raw):
-                _gmem_store_f32(addr, mask_value)
-            col = col + Int32(_BLOCK_THREADS)
+        rem_cols = vocab_size - scalar_start
+        n_scal_tiles = (rem_cols + Int32(_BLOCK_THREADS - 1)) // Int32(_BLOCK_THREADS)
+        s_tile = Int32(0)
+        while s_tile < n_scal_tiles:
+            col = scalar_start + s_tile * Int32(_BLOCK_THREADS) + tid
+            in_col = Int32(0)
+            addr_s = row_addr + col.to(Int64) * Int64(4)
+            v_s = mask_value
+            r_s = mask_raw
+            gt_s = Int32(0)
+            t_s = Uint32(0)
+            if col < vocab_size:
+                in_col = Int32(1)
+                v_s = _gmem_load_f32(addr_s)
+                r_s = _f32_to_u32_bits(v_s)
+                if _is_valid_raw(r_s) != Int32(0):
+                    u_s = _float_to_ordered_u32(v_s)
+                    if u_s > u_pivot:
+                        gt_s = Int32(1)
+                    elif u_s == u_pivot:
+                        t_s = Uint32(1)
+
+            base_tie_s = running_ties
+            if running_ties < ties_to_keep:
+                td_ts = coop.ThreadData(1)
+                td_ts[0] = t_s
+                agg_ts = coop.ThreadData(1)
+                pref_ts = coop.exclusive_sum(
+                    block, td_ts, aggregate_output=agg_ts, temp_storage=scratch
+                )
+                base_tie_s = running_ties + pref_ts[0]
+                if tid == Int32(0):
+                    s_ctrl_u32[6] = running_ties + agg_ts[0]
+                cute.arch.sync_threads()
+                running_ties = s_ctrl_u32[6]
+
+            if in_col != Int32(0):
+                keep_s = Int32(0)
+                if (gt_s != Int32(0)) or (
+                    (t_s != Uint32(0)) and (base_tie_s < ties_to_keep)
+                ):
+                    keep_s = Int32(1)
+                if (keep_s == Int32(0)) and (r_s != mask_raw):
+                    _gmem_store_f32(addr_s, mask_value)
+
+            s_tile = s_tile + Int32(1)
 
         cute.arch.sync_threads()
 
@@ -893,8 +1139,8 @@ if has_cuda_coop_cutlass():
             block = coop.this_block()
             scratch = coop.TempStorage(alignment=16, auto_sync=True)
             s_u32 = coop.TempStorage().reserve(_TILE_ITEMS, Uint32, alignment=16)
-            s_f32 = coop.TempStorage().reserve(
-                _TILE_ITEMS if self.topp_enabled else 16, Float32, alignment=16
+            s_u64 = coop.TempStorage().reserve(
+                _TILE_ITEMS if self.topp_enabled else 8, Uint64, alignment=16
             )
             s_ctrl_u32 = coop.TempStorage().reserve(8, Uint32, alignment=16)
             s_ctrl_f32 = coop.TempStorage().reserve(4, Float32, alignment=16)
@@ -1169,6 +1415,8 @@ if has_cuda_coop_cutlass():
                             action = Int32(2)
                         else:
                             _apply_mask_writeback(
+                                block,
+                                scratch,
                                 row_addr,
                                 n_vec,
                                 scalar_start,
@@ -1187,7 +1435,14 @@ if has_cuda_coop_cutlass():
                 # =============================================================
                 if cutlass.const_expr(self.topp_enabled):
                     if run_standalone_topp != Int32(0):
-                        u_min_p, u_max_p, total_valid_p, has_nan_p = _scan_row_bounds(
+                        (
+                            u_min_p,
+                            u_max_p,
+                            total_valid_p,
+                            has_nan_p,
+                            row_total_mass,
+                            row_max_cnt,
+                        ) = _scan_row_bounds(
                             block,
                             scratch,
                             row_addr,
@@ -1196,6 +1451,7 @@ if has_cuda_coop_cutlass():
                             vocab_size,
                             tid,
                             s_ctrl_u32,
+                            s_ctrl_f32,
                         )
 
                         row_max = _ordered_u32_to_float(u_max_p)
@@ -1203,6 +1459,10 @@ if has_cuda_coop_cutlass():
                         row_max_is_posinf = Int32(0)
                         if _f32_to_u32_bits(row_max) == Uint32(0x7F800000):
                             row_max_is_posinf = Int32(1)
+
+                        t_mass_fast = Float32(0.0)
+                        if p_row > Float32(0.0):
+                            t_mass_fast = p_row * row_total_mass
 
                         if total_valid_p == Uint32(0):
                             if (has_nan_p != Int32(0)) or (mask_is_neginf == Int32(0)):
@@ -1227,6 +1487,17 @@ if has_cuda_coop_cutlass():
                                 action = Int32(2)
                                 final_u_pivot = u_max_p
                                 final_ties_to_keep = eff_p
+                        elif (row_max_cnt > Uint32(0)) and (
+                            Float32(row_max_cnt) >= t_mass_fast
+                        ):
+                            # Single-pass peaked-logit fast-exit: argmax token(s)
+                            # alone cover >= p of total row probability mass.
+                            eff_top1 = _exact_equal_weight_ties(
+                                t_mass_fast, Float32(1.0), row_max_cnt
+                            )
+                            action = Int32(2)
+                            final_u_pivot = u_max_p
+                            final_ties_to_keep = eff_top1
                         elif total_valid_p <= Uint32(_TILE_ITEMS):
                             collect_mode = Int32(1)
                             collect_mask = Uint32(0)
@@ -1258,7 +1529,7 @@ if has_cuda_coop_cutlass():
                                 shift = Uint32(rem_bits_p - bits_cur)
                                 digit_mask = (Uint32(1) << Uint32(bits_cur)) - Uint32(1)
 
-                                _zero_smem_u32_f32(s_u32, s_f32, s_ctrl_u32, tid)
+                                _zero_smem_u32_u64(s_u32, s_u64, s_ctrl_u32, tid)
 
                                 vec_idx = tid
                                 while vec_idx < n_vec:
@@ -1290,10 +1561,11 @@ if has_cuda_coop_cutlass():
                                                     (s_u32.iterator + b).toint(),
                                                     lane_id,
                                                 )
-                                                if w > Float32(0.0):
-                                                    _smem_atomic_add_f32(
-                                                        (s_f32.iterator + b).toint(),
-                                                        w,
+                                                w_fx = _f32_weight_to_fx42_u64(w)
+                                                if w_fx > Uint64(0):
+                                                    _smem_atomic_add_u64(
+                                                        (s_u64.iterator + b).toint(),
+                                                        w_fx,
                                                     )
                                     vec_idx = vec_idx + Int32(_BLOCK_THREADS)
 
@@ -1315,10 +1587,11 @@ if has_cuda_coop_cutlass():
                                                 (s_u32.iterator + b).toint(),
                                                 lane_id,
                                             )
-                                            if w > Float32(0.0):
-                                                _smem_atomic_add_f32(
-                                                    (s_f32.iterator + b).toint(),
-                                                    w,
+                                            w_fx = _f32_weight_to_fx42_u64(w)
+                                            if w_fx > Uint64(0):
+                                                _smem_atomic_add_u64(
+                                                    (s_u64.iterator + b).toint(),
+                                                    w_fx,
                                                 )
                                     col = col + Int32(_BLOCK_THREADS)
                                 cute.arch.sync_threads()
@@ -1329,31 +1602,35 @@ if has_cuda_coop_cutlass():
                                     items_per_thread=_ITEMS_PER_THREAD,
                                     algorithm="vectorize",
                                 )
-                                masses_p = coop.load(
+                                masses_u64 = coop.load(
                                     block,
-                                    s_f32,
+                                    s_u64,
                                     items_per_thread=_ITEMS_PER_THREAD,
                                     algorithm="vectorize",
                                 )
                                 excl_cp = coop.exclusive_sum(
                                     block, counts_p, temp_storage=scratch
                                 )
-                                agg_mp = coop.ThreadData(1)
-                                excl_mp = coop.exclusive_sum(
+                                agg_mu64 = coop.ThreadData(1)
+                                excl_mu64 = coop.exclusive_sum(
                                     block,
-                                    masses_p,
-                                    aggregate_output=agg_mp,
+                                    masses_u64,
+                                    aggregate_output=agg_mu64,
                                     temp_storage=scratch,
                                 )
+                                agg_mp_f32 = _fx42_u64_to_f32(agg_mu64[0])
+                                excl_mp = coop.ThreadData(_ITEMS_PER_THREAD)
+                                for i in cutlass.range_constexpr(_ITEMS_PER_THREAD):
+                                    excl_mp[i] = _fx42_u64_to_f32(excl_mu64[i])
 
                                 if is_first_p_stage != Int32(0):
                                     if p_row > Float32(0.0):
-                                        rem_target = p_row * agg_mp[0]
+                                        rem_target = p_row * agg_mp_f32
                                     else:
                                         rem_target = Float32(0.0)
                                 else:
-                                    if rem_target > agg_mp[0]:
-                                        rem_target = agg_mp[0]
+                                    if rem_target > agg_mp_f32:
+                                        rem_target = agg_mp_f32
 
                                 local_best_b = Int32(-1)
                                 for i in cutlass.range_constexpr(_ITEMS_PER_THREAD):
@@ -1468,6 +1745,8 @@ if has_cuda_coop_cutlass():
                     )
                 elif action == Int32(2):
                     _apply_mask_writeback(
+                        block,
+                        scratch,
                         row_addr,
                         n_vec,
                         scalar_start,
@@ -1481,14 +1760,11 @@ if has_cuda_coop_cutlass():
 
         @cache
         @staticmethod
-        def compile(
+        def _compile_cached(
             topk_enabled: bool,
             topp_enabled: bool,
-            use_tvm_ffi: bool | None = None,
+            use_tvm_ffi: bool,
         ):
-            if use_tvm_ffi is None:
-                use_tvm_ffi = _has_usable_tvm_ffi()
-
             kernel = TopKTopPCoopKernel(
                 topk_enabled=topk_enabled, topp_enabled=topp_enabled
             )
@@ -1546,13 +1822,26 @@ if has_cuda_coop_cutlass():
                 CUstream(0),
             )
 
+        @staticmethod
+        def compile(
+            topk_enabled: bool,
+            topp_enabled: bool,
+            use_tvm_ffi: bool | None = None,
+        ):
+            resolved_ffi = (
+                _has_usable_tvm_ffi() if use_tvm_ffi is None else bool(use_tvm_ffi)
+            )
+            return TopKTopPCoopKernel._compile_cached(
+                bool(topk_enabled), bool(topp_enabled), resolved_ffi
+            )
+
 
 def warmup_topk_topp_cutedsl() -> None:
     """Ahead-of-time compile all three `(topk_enabled, topp_enabled)` CuTe DSL
     specializations so subsequent launches (including CUDA Graph capture) incur
     zero JIT overhead.
     """
-    if not can_use_topk_topp_cutedsl():
+    if _COMPILE_DISABLED or not has_cuda_coop_cutlass():
         return
     for topk_enabled, topp_enabled in ((True, False), (False, True), (True, True)):
         TopKTopPCoopKernel.compile(topk_enabled, topp_enabled)
@@ -1609,6 +1898,9 @@ def apply_top_k_top_p_cutedsl(
         assert k.ndim == 1 and k.shape[0] in (1, batch_size), (
             f"Expected 1D k of length {batch_size} or 1, got {k.shape}"
         )
+        assert k.device == logits.device, (
+            f"Expected k on {logits.device}, got {k.device}"
+        )
         k_arg = k.to(torch.int32)
     else:
         k_arg = dummy_1d.view(torch.int32)
@@ -1616,6 +1908,9 @@ def apply_top_k_top_p_cutedsl(
     if p is not None:
         assert p.ndim == 1 and p.shape[0] in (1, batch_size), (
             f"Expected 1D p of length {batch_size} or 1, got {p.shape}"
+        )
+        assert p.device == logits.device, (
+            f"Expected p on {logits.device}, got {p.device}"
         )
         p_arg = p.to(torch.float32)
     else:
@@ -1657,8 +1952,11 @@ def try_apply_top_k_top_p_cutedsl(
     global _COMPILE_DISABLED
     if not can_use_topk_topp_cutedsl(logits):
         return None
+    use_tvm_ffi = _has_usable_tvm_ffi()
     try:
-        TopKTopPCoopKernel.compile(k is not None, p is not None)
+        TopKTopPCoopKernel.compile(
+            k is not None, p is not None, use_tvm_ffi=use_tvm_ffi
+        )
     except Exception as exc:
         _COMPILE_DISABLED = True
         logger.warning_once(

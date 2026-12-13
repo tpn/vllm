@@ -822,11 +822,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Whether to use the cuda.coop.cutlass CuTe DSL kernel for in-place
     # top-k / top-p logit masking on CUDA 13+ when cuda-coop-cutlass is
-    # installed. Set to 0 to fall back to the Triton / PyTorch paths.
+    # installed. Disabled (opt-in) by default; set to 1 to enable.
     "VLLM_USE_COOP_CUTLASS_TOPK_TOPP": lambda: (
         bool(int(os.environ["VLLM_USE_COOP_CUTLASS_TOPK_TOPP"]))
         if "VLLM_USE_COOP_CUTLASS_TOPK_TOPP" in os.environ
-        else True
+        else False
+    ),
+    # Minimum batch size for automatic `apply_top_k_top_p` dispatch to
+    # `TopKTopPCoopKernel` when `VLLM_USE_COOP_CUTLASS_TOPK_TOPP=1` and
+    # Triton is available (1 CTA per vocabulary row saturates SMs at larger
+    # batch sizes, whereas split-batch Triton parallelizes within a row at
+    # small batch sizes). Set to 1 to force `TopKTopPCoopKernel` at all B.
+    "VLLM_COOP_CUTLASS_TOPK_TOPP_MIN_BATCH": lambda: max(
+        1, int(os.getenv("VLLM_COOP_CUTLASS_TOPK_TOPP_MIN_BATCH", "64"))
     ),
     # Pipeline stage partition strategy
     "VLLM_PP_LAYER_PARTITION": lambda: os.getenv("VLLM_PP_LAYER_PARTITION", None),

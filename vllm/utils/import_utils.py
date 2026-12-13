@@ -495,6 +495,7 @@ def has_cuda_coop_cutlass() -> bool:
     if not (Version("4.9.0.dev1") <= dsl_ver < Version("5")):
         return False
 
+    found_cuda13_pkg = False
     for pkg_name in (
         "nvidia-cuda-nvrtc",
         "nvidia-cuda-nvrtc-cu13",
@@ -502,9 +503,15 @@ def has_cuda_coop_cutlass() -> bool:
     ):
         try:
             tk_ver = Version(importlib.metadata.version(pkg_name))
-            return tk_ver.major == 13 and tk_ver.minor >= 1
         except (importlib.metadata.PackageNotFoundError, InvalidVersion):
             continue
+        if tk_ver.major == 13 and tk_ver.minor >= 1:
+            return True
+        if tk_ver.major == 13:
+            found_cuda13_pkg = True
+
+    if found_cuda13_pkg:
+        return False
 
     if _has_module("torch"):
         import torch
