@@ -53,6 +53,24 @@ def test_toolchain_and_env_gating(monkeypatch: pytest.MonkeyPatch):
     has_cuda_coop_cutlass.cache_clear()
     try:
         assert has_cuda_coop_cutlass() is True
+        # Non-13.1+ toolkit metadata without a 13.1+ sibling must return False.
+        monkeypatch.setattr(
+            importlib.metadata,
+            "version",
+            lambda pkg: (
+                "4.9.0"
+                if pkg == "nvidia-cutlass-dsl"
+                else (
+                    "12.6.0"
+                    if pkg == "nvidia-cuda-nvrtc"
+                    else (_ for _ in ()).throw(
+                        importlib.metadata.PackageNotFoundError(pkg)
+                    )
+                )
+            ),
+        )
+        has_cuda_coop_cutlass.cache_clear()
+        assert has_cuda_coop_cutlass() is False
     finally:
         monkeypatch.setattr(import_utils, "_has_module", orig_has_module)
         monkeypatch.setattr(importlib.metadata, "version", orig_version)
