@@ -181,19 +181,66 @@ def sparse_attn_indexer(
         prefill_metadata = attn_metadata_narrowed.prefill
         assert prefill_metadata is not None
 
-        # Get the full shared workspace buffers once (will allocate on first use).
-        # Layout switches between FP8 (head_dim bytes + 4-byte fp32 scale) and
-        # MXFP4 (head_dim/2 bytes packed + head_dim/MXFP4_BLOCK_SIZE ue8m0
-        # scales) based on use_fp4_cache.
-        workspace_manager = current_workspace_manager()
-        values_spec, scales_spec = _gather_workspace_shapes(
-            total_seq_lens, head_dim, fp8_dtype, use_fp4_cache
-        )
-        k_quant_full, k_scale_full = workspace_manager.get_simultaneous(
-            values_spec,
-            scales_spec,
-        )
+        k_quant_full: torch.Tensor | None = None
+        k_scale_full: torch.Tensor | None = None
         for chunk in prefill_metadata.chunks:
+            q_slice = q_quant[chunk.token_start : chunk.token_end]
+            q_scale_slice = (
+                q_scale[chunk.token_start : chunk.token_end]
+                if q_scale is not None
+                else None
+            )
+            w_slice = weights[chunk.token_start : chunk.token_end]
+            topk_indices = topk_indices_buffer[
+                chunk.token_start : chunk.token_end, :topk_tokens
+            ]
+            # Unchunked, uncached compress_ratio==1 BF16 prefill chunk: every
+            # request in `chunk` has `seq_len == query_len` with zero query
+            # slicing, so all `chunk.total_seq_lens` KV tokens reside in
+            # `k[chunk.token_start : chunk.token_end]` (even when decode tokens
+            # precede `chunk.token_start` in a mixed batch).
+            if (
+                not chunk.skip_kv_gather
+                and chunk.total_seq_lens == (chunk.token_end - chunk.token_start)
+                and not use_fp4_cache
+                and q_scale_slice is None
+                and k is not None
+                and q_quant.shape[0] == k.shape[0]
+                and k.shape[0] >= chunk.token_end
+                and can_use_coop_dsa_lightning_indexer(
+                    q_slice,
+                    w_slice,
+                    k[chunk.token_start : chunk.token_end],
+                    topk_tokens,
+                    enforce_perf_envelope=True,
+                )
+            ):
+                k_chunk = k[chunk.token_start : chunk.token_end]
+                direct_out = (
+                    topk_indices.is_contiguous() and (topk_indices.data_ptr() % 16) == 0
+                )
+                idx_out, _ = fused_dsa_lightning_indexer_coop(
+                    q_slice,
+                    w_slice,
+                    k_chunk,
+                    cu_seqlen_ks=chunk.cu_seqlen_ks,
+                    cu_seqlen_ke=chunk.cu_seqlen_ke,
+                    out_indices=topk_indices if direct_out else None,
+                    relative_indices=True,
+                )
+                if not direct_out:
+                    topk_indices.copy_(idx_out)
+                continue
+
+            if k_quant_full is None or k_scale_full is None:
+                workspace_manager = current_workspace_manager()
+                values_spec, scales_spec = _gather_workspace_shapes(
+                    total_seq_lens, head_dim, fp8_dtype, use_fp4_cache
+                )
+                k_quant_full, k_scale_full = workspace_manager.get_simultaneous(
+                    values_spec,
+                    scales_spec,
+                )
             k_quant = k_quant_full[: chunk.total_seq_lens]
             k_scale = k_scale_full[: chunk.total_seq_lens]
 
@@ -205,49 +252,6 @@ def sparse_attn_indexer(
                     chunk.block_table,
                     chunk.cu_seq_lens,
                 )
-
-            q_slice = q_quant[chunk.token_start : chunk.token_end]
-            q_scale_slice = (
-                q_scale[chunk.token_start : chunk.token_end]
-                if q_scale is not None
-                else None
-            )
-            w_slice = weights[chunk.token_start : chunk.token_end]
-            topk_indices = topk_indices_buffer[
-                chunk.token_start : chunk.token_end, :topk_tokens
-            ]
-            if (
-                not has_decode
-                and chunk.skip_kv_gather
-                and chunk.token_start == 0
-                and chunk.total_seq_lens == (chunk.token_end - chunk.token_start)
-                and not use_fp4_cache
-                and q_scale_slice is None
-                and k is not None
-                and k.shape[0] >= chunk.total_seq_lens
-                and can_use_coop_dsa_lightning_indexer(
-                    q_slice,
-                    w_slice,
-                    k[: chunk.total_seq_lens],
-                    topk_tokens,
-                    enforce_perf_envelope=True,
-                )
-            ):
-                direct_out = (
-                    topk_indices.is_contiguous() and (topk_indices.data_ptr() % 16) == 0
-                )
-                idx_out, _ = fused_dsa_lightning_indexer_coop(
-                    q_slice,
-                    w_slice,
-                    k[: chunk.total_seq_lens],
-                    cu_seqlen_ks=chunk.cu_seqlen_ks,
-                    cu_seqlen_ke=chunk.cu_seqlen_ke,
-                    out_indices=topk_indices if direct_out else None,
-                    relative_indices=True,
-                )
-                if not direct_out:
-                    topk_indices.copy_(idx_out)
-                continue
 
             # DeepGEMM scalar-type tags (zero-copy): MXFP4 values → int8
             # (kPackedFP4), scales → int32 squeezed to 1-D kv_sf / 2-D q_sf.

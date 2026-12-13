@@ -122,10 +122,7 @@ def can_use_coop_dsa_lightning_indexer(
     if not _validate_dsa_tensors(q, weights, k, topk_tokens):
         return False
     if enforce_perf_envelope and q is not None and k is not None:
-        if (
-            q.shape[0] <= 0
-            or q.shape[0] > envs.VLLM_COOP_CUTLASS_SPARSE_INDEXER_MAX_QUERIES
-        ):
+        if q.shape[0] <= 0:
             return False
         if k.shape[0] < envs.VLLM_COOP_CUTLASS_SPARSE_INDEXER_MIN_SEQLEN:
             return False

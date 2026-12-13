@@ -202,13 +202,147 @@ def test_dsa_opt_in_and_perf_envelope_gating(monkeypatch: pytest.MonkeyPatch):
         q8, w8, k_long, enforce_perf_envelope=True
     )
 
-    q32 = torch.zeros(
-        (32, DSA_NUM_HEADS, DSA_HEAD_DIM), device="cuda", dtype=torch.bfloat16
+    q_long = torch.zeros(
+        (8192, DSA_NUM_HEADS, DSA_HEAD_DIM), device="cuda", dtype=torch.bfloat16
     )
-    w32 = torch.ones((32, DSA_NUM_HEADS), device="cuda", dtype=torch.float32)
-    assert not can_use_coop_dsa_lightning_indexer(
-        q32, w32, k_long, enforce_perf_envelope=True
+    w_long = torch.ones((8192, DSA_NUM_HEADS), device="cuda", dtype=torch.float32)
+    assert can_use_coop_dsa_lightning_indexer(
+        q_long, w_long, k_long, enforce_perf_envelope=True
     )
+
+
+def test_sparse_attn_indexer_prefill_dispatch(monkeypatch: pytest.MonkeyPatch):
+    """Exercise `sparse_attn_indexer` end-to-end on a realistic multi-request
+    prefill chunk (with nonzero `token_start` offset and a non-contiguous
+    `topk_indices_buffer` slice) and verify the coop path is dispatched.
+    """
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers import sparse_attn_indexer as sai_mod
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerMetadata,
+        DeepseekV32IndexerPrefillChunkMetadata,
+        DeepseekV32IndexerPrefillMetadata,
+    )
+
+    monkeypatch.setattr(envs, "VLLM_USE_COOP_CUTLASS_SPARSE_INDEXER", True)
+    monkeypatch.setattr(envs, "VLLM_COOP_CUTLASS_SPARSE_INDEXER_MIN_SEQLEN", 256)
+
+    torch.manual_seed(4242)
+    prefix_offset = 4  # Preceding tokens in the batch before this prefill chunk
+    req0_len, req1_len = 192, 160
+    chunk_len = req0_len + req1_len
+    total_tokens = prefix_offset + chunk_len
+
+    hidden = torch.zeros((total_tokens, 256), device="cuda", dtype=torch.bfloat16)
+    q = (
+        torch.randn(
+            (total_tokens, DSA_NUM_HEADS, DSA_HEAD_DIM),
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        * 0.25
+    )
+    w = (
+        torch.rand((total_tokens, DSA_NUM_HEADS), device="cuda", dtype=torch.float32)
+        + 0.05
+    )
+    k = (
+        torch.randn((total_tokens, DSA_HEAD_DIM), device="cuda", dtype=torch.bfloat16)
+        * 0.25
+    )
+    # Wider second dim (256 > 128) tests non-contiguous `topk_indices` view copy-back.
+    topk_buf = torch.full((total_tokens, 256), -99, device="cuda", dtype=torch.int32)
+
+    ks_list = [0] * req0_len + [req0_len] * req1_len
+    ke_list = list(range(1, req0_len + 1)) + [
+        req0_len + i for i in range(1, req1_len + 1)
+    ]
+    ks = torch.tensor(ks_list, device="cuda", dtype=torch.int32)
+    ke = torch.tensor(ke_list, device="cuda", dtype=torch.int32)
+
+    chunk = DeepseekV32IndexerPrefillChunkMetadata(
+        cu_seqlen_ks=ks,
+        cu_seqlen_ke=ke,
+        cu_seq_lens=torch.tensor(
+            [0, req0_len, chunk_len], device="cuda", dtype=torch.int32
+        ),
+        token_to_seq=torch.zeros((chunk_len,), device="cuda", dtype=torch.int32),
+        total_seq_lens=chunk_len,
+        block_table=torch.zeros((2, 4), device="cuda", dtype=torch.int32),
+        token_start=prefix_offset,
+        token_end=total_tokens,
+        num_reqs=2,
+        skip_kv_gather=False,
+    )
+    meta = DeepseekV32IndexerMetadata(
+        seq_lens=torch.tensor([req0_len, req1_len], device="cuda", dtype=torch.int32),
+        max_seq_len=req0_len,
+        slot_mapping=torch.arange(total_tokens, device="cuda", dtype=torch.int64),
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_prefills=2,
+        num_prefill_tokens=chunk_len,
+        prefill=DeepseekV32IndexerPrefillMetadata(chunks=[chunk]),
+        decode=None,
+    )
+    monkeypatch.setattr(
+        sai_mod,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata={"layer.0.indexer": meta}),
+    )
+
+    calls = []
+    orig_coop = sai_mod.fused_dsa_lightning_indexer_coop
+
+    def _spy_coop(*args, **kwargs):
+        calls.append((args, kwargs))
+        return orig_coop(*args, **kwargs)
+
+    monkeypatch.setattr(sai_mod, "fused_dsa_lightning_indexer_coop", _spy_coop)
+
+    kv_cache = torch.empty((1, 64, 132), device="cuda", dtype=torch.uint8)
+    sai_mod.sparse_attn_indexer(
+        hidden_states=hidden,
+        k_cache_prefix="layer.0.indexer",
+        kv_cache=kv_cache,
+        q_quant=q,
+        q_scale=None,
+        k=k,
+        weights=w,
+        quant_block_size=128,
+        scale_fmt="ue8m0",
+        topk_tokens=DSA_TOPK,
+        head_dim=DSA_HEAD_DIM,
+        max_model_len=4096,
+        total_seq_lens=chunk_len,
+        topk_indices_buffer=topk_buf,
+        skip_k_cache_insert=True,
+        use_fp4_cache=False,
+    )
+
+    assert len(calls) == 1, "Expected sparse_attn_indexer to dispatch coop prefill path"
+    got_slice = topk_buf[prefix_offset:total_tokens, :DSA_TOPK]
+    idx_ref, _ = _reference_dsa_indexer(
+        q[prefix_offset:total_tokens],
+        w[prefix_offset:total_tokens],
+        k[prefix_offset:total_tokens],
+        ks,
+        ke,
+    )
+    idx_ref_rel = torch.where(idx_ref >= 0, idx_ref - ks.unsqueeze(1), idx_ref)
+    # Last query of each request has >= 128 causal candidates; check >= 98% overlap
+    # and strictly request-local [0, req_len) bounds across all rows.
+    for row_i in (req0_len - 1, chunk_len - 1):
+        overlap = (
+            len(set(got_slice[row_i].tolist()) & set(idx_ref_rel[row_i].tolist()))
+            / DSA_TOPK
+        )
+        assert overlap >= 0.98
+    req1_rows = got_slice[req0_len:]
+    valid_req1 = req1_rows[req1_rows >= 0]
+    assert int(valid_req1.min().item()) >= 0
+    assert int(valid_req1.max().item()) < req1_len
 
 
 def test_dsa_split_workspace_non_aliasing_relative_indices_and_tie_determinism():
