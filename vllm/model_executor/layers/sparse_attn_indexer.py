@@ -194,19 +194,21 @@ def sparse_attn_indexer(
             topk_indices = topk_indices_buffer[
                 chunk.token_start : chunk.token_end, :topk_tokens
             ]
-            # Unchunked, uncached compress_ratio==1 BF16 prefill chunk: every
-            # request in `chunk` has `seq_len == query_len` with zero query
-            # slicing, so all `chunk.total_seq_lens` KV tokens reside in
-            # `k[chunk.token_start : chunk.token_end]` (even when decode tokens
-            # precede `chunk.token_start` in a mixed batch).
+            # Specialized fused BF16 `index_topk == 128` (`DSA_TOPK`) uncached
+            # prefill fast path (opt-in via `VLLM_USE_COOP_CUTLASS_SPARSE_INDEXER=1`):
+            # stock FP8 `q_quant` / `index_topk == 2048` DeepSeek-V3.2 configs
+            # intentionally decline `can_use_coop_dsa_lightning_indexer` and
+            # execute the quantized DeepGEMM path below. `hidden_states.shape[0]
+            # == slot_mapping.shape[0] == q_quant.shape[0] == k.shape[0]` acts
+            # as a zero-sync row-count proxy for 1:1 uncompressed KV slots.
             if (
                 not chunk.skip_kv_gather
                 and chunk.total_seq_lens == (chunk.token_end - chunk.token_start)
                 and not use_fp4_cache
                 and q_scale_slice is None
                 and k is not None
+                and hidden_states.shape[0] == slot_mapping.shape[0]
                 and q_quant.shape[0] == k.shape[0]
-                and k.shape[0] >= chunk.token_end
                 and can_use_coop_dsa_lightning_indexer(
                     q_slice,
                     w_slice,

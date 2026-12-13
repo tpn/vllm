@@ -116,7 +116,11 @@ def can_use_coop_dsa_lightning_indexer(
     *,
     enforce_perf_envelope: bool = False,
 ) -> bool:
-    """Return True when the fused Tensor Core + `coop` DSA indexer can execute."""
+    """Return True when the fused BF16 `topk_tokens == 128` (`DSA_TOPK`) Tensor
+    Core + `coop` DSA indexer can execute. Quantized FP8 `q_quant` and wider
+    `index_topk` configs (e.g. stock DeepSeek-V3.2 `index_topk=2048`) return
+    False and remain on the DeepGEMM path.
+    """
     if not envs.VLLM_USE_COOP_CUTLASS_SPARSE_INDEXER:
         return False
     if not _validate_dsa_tensors(q, weights, k, topk_tokens):

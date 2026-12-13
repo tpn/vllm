@@ -213,8 +213,10 @@ def test_dsa_opt_in_and_perf_envelope_gating(monkeypatch: pytest.MonkeyPatch):
 
 def test_sparse_attn_indexer_prefill_dispatch(monkeypatch: pytest.MonkeyPatch):
     """Exercise `sparse_attn_indexer` end-to-end on a realistic multi-request
-    prefill chunk (with nonzero `token_start` offset and a non-contiguous
-    `topk_indices_buffer` slice) and verify the coop path is dispatched.
+    BF16 `topk_tokens=128` (`DSA_TOPK`) prefill chunk (with nonzero `token_start`
+    offset and a non-contiguous `topk_indices_buffer` slice), and verify that
+    production-like `topk_tokens=2048` or FP8 `q_quant` configs explicitly
+    decline the coop fast path and fall through to the DeepGEMM branch.
     """
     from types import SimpleNamespace
 
@@ -343,6 +345,69 @@ def test_sparse_attn_indexer_prefill_dispatch(monkeypatch: pytest.MonkeyPatch):
     valid_req1 = req1_rows[req1_rows >= 0]
     assert int(valid_req1.min().item()) >= 0
     assert int(valid_req1.max().item()) < req1_len
+
+    # Verify explicit scope limitation: production DeepSeek-V3.2 `topk_tokens=2048`
+    # and quantized FP8 `q_quant` MUST NOT take the BF16 `DSA_TOPK=128` coop path,
+    # falling through cleanly to the gather/DeepGEMM branch.
+    calls.clear()
+    fallback_sentinel_hit = []
+
+    class _FallbackReached(RuntimeError):
+        pass
+
+    def _stub_ws():
+        fallback_sentinel_hit.append(True)
+        raise _FallbackReached
+
+    monkeypatch.setattr(sai_mod, "current_workspace_manager", _stub_ws)
+    topk_buf_2048 = torch.full(
+        (total_tokens, 2048), -99, device="cuda", dtype=torch.int32
+    )
+    with pytest.raises(_FallbackReached):
+        sai_mod.sparse_attn_indexer(
+            hidden_states=hidden,
+            k_cache_prefix="layer.0.indexer",
+            kv_cache=kv_cache,
+            q_quant=q,
+            q_scale=None,
+            k=k,
+            weights=w,
+            quant_block_size=128,
+            scale_fmt="ue8m0",
+            topk_tokens=2048,
+            head_dim=DSA_HEAD_DIM,
+            max_model_len=4096,
+            total_seq_lens=chunk_len,
+            topk_indices_buffer=topk_buf_2048,
+            skip_k_cache_insert=True,
+            use_fp4_cache=False,
+        )
+    assert len(calls) == 0
+    assert len(fallback_sentinel_hit) == 1
+
+    fallback_sentinel_hit.clear()
+    q_fp8 = q.to(torch.float8_e4m3fn)
+    with pytest.raises(_FallbackReached):
+        sai_mod.sparse_attn_indexer(
+            hidden_states=hidden,
+            k_cache_prefix="layer.0.indexer",
+            kv_cache=kv_cache,
+            q_quant=q_fp8,
+            q_scale=None,
+            k=k,
+            weights=w,
+            quant_block_size=128,
+            scale_fmt="ue8m0",
+            topk_tokens=DSA_TOPK,
+            head_dim=DSA_HEAD_DIM,
+            max_model_len=4096,
+            total_seq_lens=chunk_len,
+            topk_indices_buffer=topk_buf,
+            skip_k_cache_insert=True,
+            use_fp4_cache=False,
+        )
+    assert len(calls) == 0
+    assert len(fallback_sentinel_hit) == 1
 
 
 def test_dsa_split_workspace_non_aliasing_relative_indices_and_tie_determinism():
