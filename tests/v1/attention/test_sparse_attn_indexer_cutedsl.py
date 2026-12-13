@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from vllm import envs
 from vllm.model_executor.layers.sparse_attn_indexer_cutedsl import (
     DSA_HEAD_DIM,
     DSA_NUM_HEADS,
@@ -66,7 +67,10 @@ def test_select_dsa_num_splits_heuristic():
         (32, 2048),  # 1-stage streaming
     ],
 )
-def test_dsa_lightning_indexer_parity_and_split_skv(num_q: int, seq_len: int):
+def test_dsa_lightning_indexer_parity_and_split_skv(
+    num_q: int, seq_len: int, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(envs, "VLLM_USE_COOP_CUTLASS_SPARSE_INDEXER", True)
     torch.manual_seed(100 + num_q + seq_len)
     q = (
         torch.randn(
@@ -173,3 +177,114 @@ def test_dsa_lightning_indexer_causal_bounds_and_cudagraph():
     torch.testing.assert_close(
         out_val[valid_mask2], val_ref2[valid_mask2], rtol=2e-3, atol=2e-3
     )
+
+
+def test_dsa_opt_in_and_perf_envelope_gating(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("VLLM_USE_COOP_CUTLASS_SPARSE_INDEXER", raising=False)
+    assert envs.environment_variables["VLLM_USE_COOP_CUTLASS_SPARSE_INDEXER"]() is False
+
+    q8 = torch.zeros(
+        (8, DSA_NUM_HEADS, DSA_HEAD_DIM), device="cuda", dtype=torch.bfloat16
+    )
+    w8 = torch.ones((8, DSA_NUM_HEADS), device="cuda", dtype=torch.float32)
+    k_short = torch.zeros((4096, DSA_HEAD_DIM), device="cuda", dtype=torch.bfloat16)
+    k_long = torch.zeros((8192, DSA_HEAD_DIM), device="cuda", dtype=torch.bfloat16)
+
+    monkeypatch.setattr(envs, "VLLM_USE_COOP_CUTLASS_SPARSE_INDEXER", False)
+    assert not can_use_coop_dsa_lightning_indexer(q8, w8, k_long)
+
+    monkeypatch.setattr(envs, "VLLM_USE_COOP_CUTLASS_SPARSE_INDEXER", True)
+    assert can_use_coop_dsa_lightning_indexer(q8, w8, k_short)
+    assert not can_use_coop_dsa_lightning_indexer(
+        q8, w8, k_short, enforce_perf_envelope=True
+    )
+    assert can_use_coop_dsa_lightning_indexer(
+        q8, w8, k_long, enforce_perf_envelope=True
+    )
+
+    q32 = torch.zeros(
+        (32, DSA_NUM_HEADS, DSA_HEAD_DIM), device="cuda", dtype=torch.bfloat16
+    )
+    w32 = torch.ones((32, DSA_NUM_HEADS), device="cuda", dtype=torch.float32)
+    assert not can_use_coop_dsa_lightning_indexer(
+        q32, w32, k_long, enforce_perf_envelope=True
+    )
+
+
+def test_dsa_split_workspace_non_aliasing_relative_indices_and_tie_determinism():
+    torch.manual_seed(20261213)
+    num_q, seq_len = 8, 8192
+    q = (
+        torch.randn(
+            (num_q, DSA_NUM_HEADS, DSA_HEAD_DIM), device="cuda", dtype=torch.bfloat16
+        )
+        * 0.25
+    )
+    w = torch.rand((num_q, DSA_NUM_HEADS), device="cuda", dtype=torch.float32) + 0.05
+    k = torch.randn((seq_len, DSA_HEAD_DIM), device="cuda", dtype=torch.bfloat16) * 0.25
+
+    # 1. out_scores=None under 2-stage Split-S_kv (4 splits) must never alias
+    #    part_val across CTAs and must match explicit out_scores & 1-stage bit-for-bit.
+    assert select_dsa_num_splits(num_q, seq_len) == 4
+    idx_none, _ = fused_dsa_lightning_indexer_coop(q, w, k, out_scores=None)
+    idx_explicit, _ = fused_dsa_lightning_indexer_coop(
+        q,
+        w,
+        k,
+        out_scores=torch.empty((num_q, DSA_TOPK), device="cuda", dtype=torch.float32),
+    )
+    idx_1stage, _ = fused_dsa_lightning_indexer_coop(
+        q, w, k, out_scores=None, num_splits=1
+    )
+    assert torch.equal(idx_none, idx_explicit)
+    assert torch.equal(idx_none, idx_1stage)
+
+    # 2. relative_indices=True subtracts cu_seqlen_ks[q] on valid entries while
+    #    preserving -1 tail padding across both 1-stage and 2-stage Split-S_kv.
+    ks = torch.tensor(
+        [0, 512, 1024, 2048, 3000, 4096, 6000, 8100], device="cuda", dtype=torch.int32
+    )
+    ke = torch.tensor(
+        [512, 1024, 2048, 3000, 4096, 6000, 8100, 8150],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    idx_abs, _ = fused_dsa_lightning_indexer_coop(
+        q, w, k, cu_seqlen_ks=ks, cu_seqlen_ke=ke, relative_indices=False
+    )
+    idx_rel_split, _ = fused_dsa_lightning_indexer_coop(
+        q, w, k, cu_seqlen_ks=ks, cu_seqlen_ke=ke, relative_indices=True
+    )
+    idx_rel_1s, _ = fused_dsa_lightning_indexer_coop(
+        q, w, k, cu_seqlen_ks=ks, cu_seqlen_ke=ke, relative_indices=True, num_splits=1
+    )
+    expected_rel = torch.where(idx_abs >= 0, idx_abs - ks.unsqueeze(1), idx_abs)
+    assert torch.equal(idx_rel_split, expected_rel)
+    assert torch.equal(idx_rel_1s, expected_rel)
+    assert int((idx_rel_split[7] == -1).sum().item()) == DSA_TOPK - 50
+    assert int(idx_rel_split[7, :50].min().item()) >= 0
+    assert int(idx_rel_split[7, :50].max().item()) < 50
+
+    # 3. Lowest-kv_idx tie-breaking determinism across all-zero scores & reruns.
+    q_zero = torch.zeros_like(q)
+    idx_tie_split, _ = fused_dsa_lightning_indexer_coop(
+        q_zero, w, k, cu_seqlen_ks=ks, cu_seqlen_ke=ke, relative_indices=True
+    )
+    idx_tie_1s, _ = fused_dsa_lightning_indexer_coop(
+        q_zero,
+        w,
+        k,
+        cu_seqlen_ks=ks,
+        cu_seqlen_ke=ke,
+        relative_indices=True,
+        num_splits=1,
+    )
+    assert torch.equal(idx_tie_split, idx_tie_1s)
+    expected_0_127 = torch.arange(DSA_TOPK, device="cuda", dtype=torch.int32)
+    for r in range(7):
+        assert torch.equal(idx_tie_split[r], expected_0_127)
+    for _ in range(8):
+        idx_rerun, _ = fused_dsa_lightning_indexer_coop(
+            q_zero, w, k, cu_seqlen_ks=ks, cu_seqlen_ke=ke, relative_indices=True
+        )
+        assert torch.equal(idx_rerun, idx_tie_split)

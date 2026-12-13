@@ -217,7 +217,11 @@ def sparse_attn_indexer(
                 chunk.token_start : chunk.token_end, :topk_tokens
             ]
             if (
-                not use_fp4_cache
+                not has_decode
+                and chunk.skip_kv_gather
+                and chunk.token_start == 0
+                and chunk.total_seq_lens == (chunk.token_end - chunk.token_start)
+                and not use_fp4_cache
                 and q_scale_slice is None
                 and k is not None
                 and k.shape[0] >= chunk.total_seq_lens
@@ -226,18 +230,23 @@ def sparse_attn_indexer(
                     w_slice,
                     k[: chunk.total_seq_lens],
                     topk_tokens,
+                    enforce_perf_envelope=True,
                 )
             ):
-                fused_dsa_lightning_indexer_coop(
+                direct_out = (
+                    topk_indices.is_contiguous() and (topk_indices.data_ptr() % 16) == 0
+                )
+                idx_out, _ = fused_dsa_lightning_indexer_coop(
                     q_slice,
                     w_slice,
                     k[: chunk.total_seq_lens],
                     cu_seqlen_ks=chunk.cu_seqlen_ks,
                     cu_seqlen_ke=chunk.cu_seqlen_ke,
-                    out_indices=topk_indices.contiguous()
-                    if not topk_indices.is_contiguous()
-                    else topk_indices,
+                    out_indices=topk_indices if direct_out else None,
+                    relative_indices=True,
                 )
+                if not direct_out:
+                    topk_indices.copy_(idx_out)
                 continue
 
             # DeepGEMM scalar-type tags (zero-copy): MXFP4 values → int8
